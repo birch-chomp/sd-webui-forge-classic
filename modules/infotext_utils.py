@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+from functools import partial
+from typing import Any, Callable
 
 import gradio as gr
 from PIL import Image
@@ -144,6 +146,30 @@ def bind_buttons(buttons, send_image, send_generate_info):
 def register_paste_params_button(binding: ParamBinding):
     registered_param_bindings.append(binding)
 
+def _parse_info(output: gr.components.IOComponent, key: str | Callable, params: dict[str, Any]):
+    if callable(key):
+        v = key(params)
+    else:
+        v = params.get(key, None)
+
+    if v is None:
+        return gr.skip()
+    if isinstance(v, type_of_gr_update):
+        return v
+
+    try:
+        valtype = type(output.value)
+
+        if valtype == bool and v == "False":
+            val = False
+        elif valtype == int:
+            val = float(v)
+        else:
+            val = valtype(v)
+
+        return gr.update(value=val)
+    except Exception:
+        return gr.skip()
 
 def connect_paste_params_buttons():
     for binding in registered_param_bindings:
@@ -182,12 +208,46 @@ def connect_paste_params_buttons():
                 *binding.paste_field_names,
             ]
 
-            binding.paste_button.click(
-                fn=lambda *x: x,
-                inputs=[field for field, name in paste_fields[binding.source_tabname]["fields"] if name in paste_field_names],
-                outputs=[field for field, name in fields if name in paste_field_names],
-                show_progress=False,
-            )
+            if binding.source_tabname == "txt2img" and shared.opts.send_image_info_t2i_to_i2i:
+
+                def read_infotext(gallery: list[dict], index: int, paste_fields: list[tuple]):
+                    res = []
+
+                    if len(gallery) == 0:
+                        for _ in paste_fields:
+                            res.append(gr.skip())
+                        return res
+
+                    image = image_from_url_text(gallery[index])
+                    info, _ = images.read_info_from_image(image)
+
+                    if not info:
+                        for _ in paste_fields:
+                            res.append(gr.skip())
+                        return res
+
+                    params = parse_generation_parameters(info)
+                    script_callbacks.infotext_pasted_callback(info, params)
+
+                    for output, key in paste_fields:
+                        res.append(_parse_info(output, key, params))
+
+                    return res
+
+                binding.paste_button.click(
+                    fn=partial(read_infotext, paste_fields=[(field, name) for field, name in fields if name in paste_field_names]),
+                    inputs=[binding.source_image_component, shared.t2i_gallery_index],
+                    outputs=[field for field, name in fields if name in paste_field_names],
+                    show_progress=False,
+                )
+
+            else:
+                binding.paste_button.click(
+                    fn=lambda *x: x,
+                    inputs=[field for field, name in paste_fields[binding.source_tabname]["fields"] if name in paste_field_names],
+                    outputs=[field for field, name in fields if name in paste_field_names],
+                    show_progress=False,
+                )
 
         binding.paste_button.click(
             fn=None,
